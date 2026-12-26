@@ -1,0 +1,1778 @@
+#!/usr/bin/env rust-script
+//! ```cargo
+//! [package]
+//! edition = "2021"
+//!
+//! [dependencies]
+//! ratatui = "=0.30.2"
+//! crossterm = { version = "=0.29.0", features = ["use-dev-tty"] }
+//! mlua = { version = "=0.12.3", features = ["lua54", "vendored"] }
+//! ```
+
+use crossterm::{
+    cursor,
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute, terminal,
+};
+use mlua::{
+    chunk::ChunkMode, AnyUserData, FromLua, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, UserData, UserDataFields,
+    UserDataMethods, Value, VmState,
+};
+use ratatui::{
+    backend::CrosstermBackend,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::Line,
+    Terminal,
+};
+use std::{
+    cell::{Cell, RefCell},
+    fs::{File, OpenOptions},
+    io::{BufRead, BufWriter, Write},
+    os::fd::FromRawFd,
+    path::PathBuf,
+    process::exit,
+    rc::Rc,
+    sync::mpsc::{channel, Receiver, TryRecvError},
+    time::{Duration, Instant},
+};
+
+const EXIT_OK: i32 = 0;
+const EXIT_CANCEL: i32 = 1;
+const EXIT_ERROR: i32 = 255;
+const FRAME: Duration = Duration::from_millis(33);
+const STILL_FRAME: Duration = Duration::from_millis(200);
+const HOOK_LIMIT: Duration = Duration::from_millis(100);
+const MEMORY_LIMIT: usize = 64 << 20;
+const LONGEST_EFFECT: f32 = 3.0;
+const HOOKS: [&str; 6] = ["background", "marked", "open", "mark", "ok", "cancel"];
+
+type Rgb = (f32, f32, f32);
+
+#[derive(Clone, Copy)]
+struct Theme {
+    sky_top: Rgb,
+    sky_bottom: Rgb,
+    panel: Rgb,
+    text: Rgb,
+    muted: Rgb,
+    accent: Rgb,
+    accent_alt: Rgb,
+}
+
+const CALM: &str = r##"local theme = {
+  colors = {
+    sky = { "#080c20", "#261854" },
+    panel = "#14162a",
+    text = "#e2e6f8",
+    muted = "#7a82a8",
+    accent = "#5cd8ff",
+    accent_alt = "#f068d6",
+  },
+  timing = { open = 0.45, mark = 0.7, ok = 0.32, cancel = 0.32 },
+}
+
+function theme.particles(glyphs, speed)
+  local flakes = {}
+  return function(canvas, state)
+    local wanted = canvas.width * canvas.height // 55
+    while #flakes < wanted do
+      flakes[#flakes + 1] = {
+        x = math.random() * canvas.width,
+        y = math.random() * canvas.height,
+        sway = math.random() * 6.28,
+        fall = (0.8 + math.random() * 2.6) * speed,
+        light = 0.25 + math.random() * 0.6,
+        glyph = glyphs[math.random(#glyphs)],
+      }
+    end
+    local bright = mix(state.colors.accent, state.colors.text, 0.5)
+    for i = 1, wanted do
+      local flake = flakes[i]
+      flake.y = (flake.y + flake.fall * state.dt) % canvas.height
+      flake.x = (flake.x + math.sin(state.time * 0.8 + flake.sway) * state.dt) % canvas.width
+      local x, y = flake.x + 1, flake.y + 1
+      canvas:put(x, y, flake.glyph, mix(canvas:bg(x, y), bright, flake.light))
+    end
+  end
+end
+
+function theme.reveal(canvas, state, shown)
+  local w = state.window
+  local cx, cy = w.x + w.width / 2, w.y + w.height / 2
+  for y = w.y, w.y + w.height - 1 do
+    for x = w.x, w.x + w.width - 1 do
+      local reach = math.abs(x - cx) / w.width + math.abs(y - cy) / w.height
+      if noise(x, y) * 0.35 + reach * 0.65 > shown then
+        canvas:erase(x, y)
+      end
+    end
+  end
+end
+
+theme.background = theme.particles({ "·", "•", "*", "·" }, 1.0)
+
+function theme.open(canvas, state)
+  local w = state.window
+  local front = w.x + (w.width + 12) * state.progress
+  for y = w.y + 1, w.y + w.height - 2 do
+    for x = w.x + 1, w.x + w.width - 2 do
+      if x + noise(x, y) * 12 > front then
+        canvas:put(x, y, " ")
+      end
+    end
+  end
+  theme.reveal(canvas, state, state.progress * 1.4)
+end
+
+function theme.mark(canvas, state)
+  local row, colors = state.row, state.colors
+  local flash = 1 - state.elapsed / 0.32
+  if flash > 0 then
+    for x = row.x, row.x + row.width - 1 do
+      canvas:tint(x, row.y, colors.accent_alt, flash * flash)
+    end
+  end
+  local glyphs, t = { "✦", "•", "·", "+" }, state.elapsed
+  for i = 1, 14 do
+    local angle = noise(state.seed, i) * 6.28
+    local speed = 6 + noise(state.seed, i + 20) * 16
+    local life = 0.35 + noise(state.seed, i + 40) * 0.35 - t
+    if life > 0 then
+      local x = row.x + 1 + math.cos(angle) * speed * 1.8 * t
+      local y = row.y + math.sin(angle) * speed * 0.6 * t + 7 * t * t
+      canvas:put(x, y, glyphs[i % 4 + 1], mix(colors.accent, colors.accent_alt, life * 2))
+    end
+  end
+end
+
+function theme.ok(canvas, state)
+  local w, p = state.window, state.progress
+  local cx, cy = w.x + w.width / 2, w.y + w.height / 2
+  local hot = mix(state.colors.accent_alt, state.colors.accent, p)
+  canvas:erase()
+  for y = w.y, w.y + w.height - 1 do
+    for x = w.x, w.x + w.width - 1 do
+      local n = noise(x, y)
+      if n >= p then
+        local push = p * p * (0.6 + n * 1.6)
+        local glyph = canvas:glyph(x, y)
+        if glyph == " " then
+          glyph = "·"
+        end
+        canvas:put(x + (x - cx) * push, y + (y - cy) * push + p * p * 3, glyph, hot)
+      end
+    end
+  end
+end
+
+function theme.cancel(canvas, state)
+  theme.reveal(canvas, state, 1 - state.progress)
+end
+
+return theme
+"##;
+
+const DANGER: &str = r##"local calm = theme("calm")
+
+local danger = {
+  base = "calm",
+  colors = {
+    sky = { "#18040a", "#7c1412" },
+    panel = "#220f14",
+    text = "#fae6e0",
+    muted = "#b07a74",
+    accent = "#ff5c40",
+    accent_alt = "#ffc648",
+  },
+  timing = { ok = 0.85 },
+}
+
+danger.background = calm.particles({ "·", "'", "•", "·" }, -1.6)
+
+local stops = {
+  { 0.2, 0x5c0a08 },
+  { 0.4, 0xd62a0e },
+  { 0.65, 0xfa8016 },
+  { 0.88, 0xffd654 },
+  { 1.0, 0xfff8d6 },
+}
+
+local palette = {}
+for i = 4, 20 do
+  local heat = i / 20
+  for n = 2, #stops do
+    local low, high = stops[n - 1], stops[n]
+    if heat <= high[1] then
+      palette[i] = mix(low[2], high[2], (heat - low[1]) / (high[1] - low[1]))
+      break
+    end
+  end
+end
+
+local fire = { heat = {}, width = 0, height = 0, level = 0, pending = 0 }
+
+local function kindle(canvas)
+  if fire.width == canvas.width and fire.height == canvas.height * 2 then
+    return
+  end
+  fire.width, fire.height, fire.heat = canvas.width, canvas.height * 2, {}
+  for i = 1, fire.width * fire.height do
+    fire.heat[i] = 0
+  end
+end
+
+local function climb(time)
+  local heat, width, height = fire.heat, fire.width, fire.height
+  local random = math.random
+  local cooling = 2 / math.max(1, fire.level * 2)
+  local reach = math.min(height - 1, math.ceil(fire.level * 5) + 8)
+  for y = height - 1 - reach, height - 2 do
+    local here, below = y * width, (y + 1) * width
+    for x = 1, width do
+      local from = x + random(3) - 2
+      if from < 1 then
+        from = 1
+      elseif from > width then
+        from = width
+      end
+      local left = heat[below + from] - random() * cooling
+      heat[here + x] = left > 0 and left or 0
+    end
+  end
+  local base = (height - 1) * width
+  for x = 1, width do
+    local tongues = math.sin(x * 0.31 + time * 1.7) + math.sin(x * 0.13 - time * 1.1)
+    local fuel = 0.78 + 0.16 * tongues + 0.14 * random()
+    heat[base + x] = fire.level > 0.4 and math.max(0, math.min(1, fuel)) or 0
+  end
+end
+
+local function burn(canvas, state, target, speed, steps)
+  kindle(canvas)
+  fire.level = fire.level + (target - fire.level) * (1 - math.exp(-speed * state.dt))
+  fire.pending = fire.pending + state.dt * steps
+  while fire.pending >= 0.045 do
+    fire.pending = fire.pending - 0.045
+    climb(state.time)
+  end
+end
+
+local function shade(heat, behind)
+  local step = (heat * 20 + 0.5) // 1
+  if step < 4 then
+    return mix(behind, stops[1][2], step / 4)
+  end
+  return palette[step]
+end
+
+local function draw(canvas)
+  local heat, width = fire.heat, fire.width
+  for y = 1, canvas.height do
+    local upper, lower = (y * 2 - 2) * width, (y * 2 - 1) * width
+    for x = 1, width do
+      local top, bottom = heat[upper + x], heat[lower + x]
+      if top >= 0.05 or bottom >= 0.05 then
+        local behind = canvas:bg(x, y)
+        canvas:pixels(x, y, shade(top, behind), shade(bottom, behind))
+      end
+    end
+  end
+end
+
+function danger.marked(canvas, state)
+  if state.phase == "ok" and state.marked > 0 then
+    return
+  end
+  local target = 0
+  if state.marked > 0 and state.phase ~= "cancel" then
+    target = math.min(3 + 2.2 * math.sqrt(state.marked), canvas.height * 0.4)
+  end
+  if target == 0 and fire.level < 0.1 then
+    return
+  end
+  burn(canvas, state, target, 4, 1)
+  draw(canvas)
+end
+
+function danger.ok(canvas, state)
+  if state.marked == 0 then
+    local quick = state.elapsed / calm.timing.ok
+    state.progress = math.min(1, quick)
+    calm.ok(canvas, state)
+    return quick >= 1
+  end
+  burn(canvas, state, state.progress > 0.6 and 0 or canvas.height * 1.6, 9, 5)
+  local w = state.window
+  local front = canvas.height * (1 - state.progress * 2)
+  for y = w.y, w.y + w.height - 1 do
+    for x = w.x, w.x + w.width - 1 do
+      local ahead = front - y + noise(x, y) * 5
+      if ahead <= 0 then
+        canvas:erase(x, y)
+      elseif ahead < 3 then
+        canvas:tint(x, y, 0x140604, 1 - ahead / 3)
+      end
+    end
+  end
+  draw(canvas)
+end
+
+return danger
+"##;
+
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+}
+
+fn color(c: Rgb) -> Color {
+    Color::Rgb(c.0 as u8, c.1 as u8, c.2 as u8)
+}
+
+fn noise(x: u16, y: u16) -> f32 {
+    let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) % 1000) as f32 / 1000.0
+}
+
+fn rgb(n: u32) -> Rgb {
+    ((n >> 16 & 255) as f32, (n >> 8 & 255) as f32, (n & 255) as f32)
+}
+
+fn number(c: Rgb) -> u32 {
+    (c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32
+}
+
+fn rgb_of(color: Color) -> Option<Rgb> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r as f32, g as f32, b as f32)),
+        _ => None,
+    }
+}
+
+fn script_color(value: &Value) -> Option<Rgb> {
+    match value {
+        Value::Integer(n) => Some(rgb(*n as u32)),
+        Value::String(s) => {
+            let hex = s.to_str().ok()?.strip_prefix('#')?.to_string();
+            (hex.len() == 6).then(|| u32::from_str_radix(&hex, 16).ok().map(rgb))?
+        }
+        _ => None,
+    }
+}
+
+struct Shade(u32);
+
+impl FromLua for Shade {
+    fn from_lua(value: Value, _: &Lua) -> mlua::Result<Self> {
+        let shade = script_color(&value).map(|c| Shade(number(c)));
+        shade.ok_or_else(|| mlua::Error::runtime(format!("expected a color, got {}", value.type_name())))
+    }
+}
+
+struct Surface {
+    frame: Buffer,
+    panel: Buffer,
+    behind: Buffer,
+    window: Rect,
+}
+
+impl Surface {
+    fn at(&self, x: f64, y: f64) -> Option<(u16, u16)> {
+        let (x, y) = (x.floor() - 1.0, y.floor() - 1.0);
+        let inside = x >= 0.0 && y >= 0.0 && x < self.frame.area.width as f64 && y < self.frame.area.height as f64;
+        inside.then_some((x as u16, y as u16))
+    }
+
+    fn erase(&mut self, at: (u16, u16)) {
+        if let (Some(cell), Some(old)) = (self.frame.cell_mut(at), self.behind.cell(at)) {
+            *cell = old.clone();
+        }
+    }
+}
+
+struct Canvas(Rc<RefCell<Surface>>);
+
+impl UserData for Canvas {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("width", |_, canvas| Ok(canvas.0.borrow().frame.area.width));
+        fields.add_field_method_get("height", |_, canvas| Ok(canvas.0.borrow().frame.area.height));
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        type Put = (f64, f64, mlua::LuaString, Option<Shade>, Option<Shade>);
+        methods.add_method("put", |_, canvas, (x, y, text, fg, bg): Put| {
+            let mut surface = canvas.0.borrow_mut();
+            if let Some((x, y)) = surface.at(x, y) {
+                let mut style = Style::new();
+                style.fg = fg.map(|c| color(rgb(c.0)));
+                style.bg = bg.map(|c| color(rgb(c.0)));
+                let room = surface.frame.area.width - x;
+                surface.frame.set_stringn(x, y, &*text.to_str()?, room as usize, style);
+            }
+            Ok(())
+        });
+        methods.add_method("pixels", |_, canvas, (x, y, top, bottom): (f64, f64, Shade, Shade)| {
+            let mut surface = canvas.0.borrow_mut();
+            if let Some(at) = surface.at(x, y) {
+                surface.frame[at].set_symbol("▀").set_fg(color(rgb(top.0))).set_bg(color(rgb(bottom.0)));
+            }
+            Ok(())
+        });
+        methods.add_method("bg", |_, canvas, (x, y): (f64, f64)| {
+            let surface = canvas.0.borrow();
+            Ok(surface.at(x, y).and_then(|at| rgb_of(surface.frame[at].bg)).map_or(0, number))
+        });
+        methods.add_method("tint", |_, canvas, (x, y, tint, amount): (f64, f64, Shade, f32)| {
+            let mut surface = canvas.0.borrow_mut();
+            if let Some(at) = surface.at(x, y) {
+                let cell = &mut surface.frame[at];
+                cell.fg = rgb_of(cell.fg).map_or(cell.fg, |c| color(mix(c, rgb(tint.0), amount)));
+                cell.bg = rgb_of(cell.bg).map_or(cell.bg, |c| color(mix(c, rgb(tint.0), amount)));
+            }
+            Ok(())
+        });
+        methods.add_method("glyph", |lua, canvas, (x, y): (f64, f64)| {
+            let surface = canvas.0.borrow();
+            lua.create_string(surface.at(x, y).map_or(" ", |at| surface.panel[at].symbol()))
+        });
+        methods.add_method("copy", |_, canvas, (x, y, to_x, to_y): (f64, f64, f64, f64)| {
+            let mut surface = canvas.0.borrow_mut();
+            if let (Some(from), Some(to)) = (surface.at(x, y), surface.at(to_x, to_y)) {
+                surface.frame[to] = surface.panel[from].clone();
+            }
+            Ok(())
+        });
+        methods.add_method("erase", |_, canvas, (x, y): (Option<f64>, Option<f64>)| {
+            let mut surface = canvas.0.borrow_mut();
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    if let Some(at) = surface.at(x, y) {
+                        surface.erase(at);
+                    }
+                }
+                _ => {
+                    for at in surface.window.positions() {
+                        surface.erase(at.into());
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+thread_local! {
+    static LOADING: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+}
+
+fn themes_dir() -> PathBuf {
+    let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config");
+    std::env::var_os("XDG_CONFIG_HOME").map_or_else(home, PathBuf::from).join("duolog/themes")
+}
+
+fn theme_source(name: &str, builtin_only: bool) -> Result<String, String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(format!("'{name}' is not a theme name"));
+    }
+    let file = themes_dir().join(format!("{name}.lua"));
+    if !builtin_only && file.exists() {
+        return std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()));
+    }
+    match name {
+        "calm" => Ok(CALM.into()),
+        "danger" => Ok(DANGER.into()),
+        _ => Err(format!("no theme '{name}' in {}", themes_dir().display())),
+    }
+}
+
+fn load_theme(lua: &Lua, name: &str) -> mlua::Result<Table> {
+    let repeated = LOADING.with_borrow(|loading| loading.iter().filter(|n| *n == name).count());
+    if repeated > 1 || repeated == 1 && !matches!(name, "calm" | "danger") {
+        return Err(mlua::Error::runtime(format!("theme '{name}' is based on itself")));
+    }
+    let source = theme_source(name, repeated > 0).map_err(mlua::Error::runtime)?;
+    LOADING.with_borrow_mut(|loading| loading.push(name.into()));
+    let theme = read_theme(lua, name, &source);
+    LOADING.with_borrow_mut(|loading| loading.pop());
+    theme
+}
+
+fn read_theme(lua: &Lua, name: &str, source: &str) -> mlua::Result<Table> {
+    let theme: Table = lua.load(source).set_name(format!("@{name}.lua")).set_mode(ChunkMode::Text).eval()?;
+    let base = theme.get::<Option<String>>("base")?;
+    if source == CALM && base.is_none() {
+        return Ok(theme);
+    }
+    let base = load_theme(lua, base.as_deref().unwrap_or("calm"))?;
+    for pair in base.pairs::<Value, Value>() {
+        let (key, inherited) = pair?;
+        match (theme.get::<Value>(key.clone())?, inherited) {
+            (Value::Nil, inherited) => theme.set(key, inherited)?,
+            (Value::Table(own), Value::Table(inherited)) => {
+                for pair in inherited.pairs::<Value, Value>() {
+                    let (key, value) = pair?;
+                    if own.get::<Value>(key.clone())?.is_nil() {
+                        own.set(key, value)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(theme)
+}
+
+fn sandbox(deadline: Rc<Cell<Instant>>) -> mlua::Result<Lua> {
+    let lua = Lua::new_with(StdLib::MATH | StdLib::TABLE | StdLib::UTF8, LuaOptions::default())?;
+    let globals = lua.globals();
+    let allowed = [
+        "math", "table", "utf8", "ipairs", "pairs", "next", "select", "tonumber", "tostring", "type", "error", "assert",
+    ];
+    for pair in globals.clone().pairs::<String, Value>() {
+        let (name, _) = pair?;
+        if !allowed.contains(&name.as_str()) {
+            globals.set(name, Value::Nil)?;
+        }
+    }
+    globals.get::<Table>("table")?.set("move", Value::Nil)?;
+    globals.set("theme", lua.create_function(|lua, name: String| load_theme(lua, &name))?)?;
+    globals.set("mix", lua.create_function(|_, (a, b, t): (Shade, Shade, f32)| Ok(number(mix(rgb(a.0), rgb(b.0), t))))?)?;
+    globals.set("noise", lua.create_function(|_, (x, y): (f64, f64)| Ok(noise(x as i64 as u16, y as i64 as u16)))?)?;
+    lua.set_memory_limit(MEMORY_LIMIT)?;
+    lua.set_hook(HookTriggers::new().every_nth_instruction(10_000), move |_, _| {
+        if Instant::now() > deadline.get() {
+            return Err(mlua::Error::runtime(format!("took longer than {} ms", HOOK_LIMIT.as_millis())));
+        }
+        Ok(VmState::Continue)
+    })?;
+    Ok(lua)
+}
+
+struct Scene {
+    theme: Theme,
+    glow: bool,
+    hooks: Vec<(&'static str, Function)>,
+    timing: Table,
+    state: Table,
+    canvas: AnyUserData,
+    surface: Rc<RefCell<Surface>>,
+    deadline: Rc<Cell<Instant>>,
+    error: Option<String>,
+    lua: Lua,
+}
+
+fn first_line(error: &mlua::Error) -> String {
+    let text = error.to_string();
+    let line = text.lines().next().unwrap_or_default();
+    line.trim_start_matches("runtime error: ").trim_start_matches("syntax error: ").to_string()
+}
+
+impl Scene {
+    fn load() -> Self {
+        let name = std::env::var("DUOLOG_THEME").ok().filter(|n| !n.is_empty()).unwrap_or("calm".into());
+        Scene::build(&name).unwrap_or_else(|error| {
+            let mut scene = Scene::build_from(CALM).unwrap_or_else(|e| fail(&first_line(&e)));
+            scene.error = Some(format!("theme {name}: {}", first_line(&error)));
+            scene
+        })
+    }
+
+    fn build(name: &str) -> mlua::Result<Self> {
+        Scene::with(|lua| load_theme(lua, name))
+    }
+
+    fn build_from(source: &str) -> mlua::Result<Self> {
+        Scene::with(|lua| read_theme(lua, "calm", source))
+    }
+
+    fn with(load: impl Fn(&Lua) -> mlua::Result<Table>) -> mlua::Result<Self> {
+        let deadline = Rc::new(Cell::new(Instant::now() + HOOK_LIMIT));
+        let lua = sandbox(deadline.clone())?;
+        let table = load(&lua)?;
+        let colors: Table = table.get("colors")?;
+        let pick = |key: &str| -> mlua::Result<Rgb> {
+            script_color(&colors.get(key)?).ok_or_else(|| mlua::Error::runtime(format!("colors.{key} is not a color")))
+        };
+        let sky: Table = colors.get("sky")?;
+        let edge = |i: i64| -> mlua::Result<Rgb> {
+            script_color(&sky.get(i)?).ok_or_else(|| mlua::Error::runtime("colors.sky needs two colors"))
+        };
+        let theme = Theme {
+            sky_top: edge(1)?,
+            sky_bottom: edge(2)?,
+            panel: pick("panel")?,
+            text: pick("text")?,
+            muted: pick("muted")?,
+            accent: pick("accent")?,
+            accent_alt: pick("accent_alt")?,
+        };
+        let enabled = enabled_effects();
+        let mut hooks = vec![];
+        for name in HOOKS {
+            match table.get::<Value>(name)? {
+                Value::Function(hook) if enabled.contains(&name) => hooks.push((name, hook)),
+                Value::Function(_) | Value::Nil | Value::Boolean(false) => {}
+                _ => return Err(mlua::Error::runtime(format!("{name} is not a function"))),
+            }
+        }
+        let state = lua.create_table()?;
+        let shades = lua.create_table()?;
+        for (key, value) in [
+            ("panel", theme.panel),
+            ("text", theme.text),
+            ("muted", theme.muted),
+            ("accent", theme.accent),
+            ("accent_alt", theme.accent_alt),
+        ] {
+            shades.set(key, number(value))?;
+        }
+        state.set("colors", shades)?;
+        let empty = || Buffer::empty(Rect::ZERO);
+        let surface = Surface { frame: empty(), panel: empty(), behind: empty(), window: Rect::ZERO };
+        let surface = Rc::new(RefCell::new(surface));
+        Ok(Scene {
+            theme,
+            glow: enabled.contains(&"glow"),
+            hooks,
+            timing: table.get("timing")?,
+            state,
+            canvas: lua.create_userdata(Canvas(surface.clone()))?,
+            surface,
+            deadline,
+            error: None,
+            lua,
+        })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.hooks.iter().any(|(n, _)| *n == name)
+    }
+
+    fn animated(&self) -> bool {
+        self.glow || !self.hooks.is_empty()
+    }
+
+    fn duration(&self, name: &str) -> f32 {
+        if !self.has(name) {
+            return 0.0;
+        }
+        self.timing.get::<f32>(name).unwrap_or(0.3).clamp(0.01, LONGEST_EFFECT)
+    }
+
+    fn call(&mut self, name: &str, elapsed: f32) -> bool {
+        let Some(index) = self.hooks.iter().position(|(n, _)| *n == name) else { return true };
+        let _ = self.state.set("elapsed", elapsed);
+        let _ = self.state.set("progress", (elapsed / self.duration(name)).clamp(0.0, 1.0));
+        self.deadline.set(Instant::now() + HOOK_LIMIT);
+        match self.hooks[index].1.call::<Value>((self.canvas.clone(), self.state.clone())) {
+            Ok(done) => matches!(done, Value::Boolean(true)),
+            Err(error) => {
+                self.error = Some(format!("{name}: {}", first_line(&error)));
+                self.hooks.remove(index);
+                true
+            }
+        }
+    }
+}
+
+fn enabled_effects() -> Vec<&'static str> {
+    let known = || HOOKS.into_iter().chain(["glow"]);
+    let setting = std::env::var("DUOLOG_FX").unwrap_or_default();
+    match setting.as_str() {
+        "" | "on" => known().collect(),
+        "off" => vec![],
+        list => list
+            .split(',')
+            .map(|name| {
+                let name = name.trim();
+                known().find(|k| *k == name).unwrap_or_else(|| {
+                    let names = known().collect::<Vec<_>>().join(", ");
+                    fail(&format!("DUOLOG_FX: '{name}' is not one of on, off, {names}"))
+                })
+            })
+            .collect(),
+    }
+}
+
+fn animation_speed() -> f32 {
+    let setting = std::env::var("DUOLOG_SPEED").unwrap_or_default();
+    if setting.is_empty() {
+        return 1.0;
+    }
+    match setting.parse::<f32>() {
+        Ok(speed) if (0.1..=10.0).contains(&speed) => speed,
+        _ => fail(&format!("DUOLOG_SPEED: '{setting}' is not a number from 0.1 to 10")),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Menu,
+    Checklist,
+    Radiolist,
+    YesNo,
+    Message,
+    Info,
+    Input,
+    Password,
+    Gauge,
+    TextFile,
+}
+
+impl Kind {
+    fn is_list(self) -> bool {
+        matches!(self, Kind::Menu | Kind::Checklist | Kind::Radiolist)
+    }
+
+    fn has_marks(self) -> bool {
+        matches!(self, Kind::Checklist | Kind::Radiolist)
+    }
+
+    fn is_field(self) -> bool {
+        matches!(self, Kind::Input | Kind::Password)
+    }
+
+    fn has_buttons(self) -> bool {
+        !matches!(self, Kind::Info | Kind::Gauge)
+    }
+}
+
+struct Item {
+    tag: String,
+    text: String,
+    on: bool,
+}
+
+struct Button {
+    label: String,
+    code: i32,
+}
+
+struct Request {
+    kind: Kind,
+    title: String,
+    backtitle: String,
+    separate: bool,
+    insecure: bool,
+    no_tags: bool,
+    no_items: bool,
+    default_item: Option<String>,
+    output_fd: i32,
+    text: String,
+    height: i32,
+    width: i32,
+    list: i32,
+    items: Vec<Item>,
+    buttons: Vec<Button>,
+    button: usize,
+    value: String,
+    percent: f32,
+}
+
+#[derive(Default)]
+struct Labels {
+    ok: Option<String>,
+    cancel: Option<String>,
+    yes: Option<String>,
+    no: Option<String>,
+    exit: Option<String>,
+    no_cancel: bool,
+    default: Option<String>,
+}
+
+const HELP: &str = "\
+Usage: duolog [options] <box>
+
+Boxes:
+  --menu        <text> <height> <width> <list-height> <tag> <item>...
+  --checklist   <text> <height> <width> <list-height> <tag> <item> <status>...
+  --radiolist   <text> <height> <width> <list-height> <tag> <item> <status>...
+  --yesno       <text> <height> <width>
+  --msgbox      <text> <height> <width>
+  --infobox     <text> <height> <width>
+  --inputbox    <text> <height> <width> [<init>]
+  --passwordbox <text> <height> <width> [<init>]
+  --gauge       <text> <height> <width> [<percent>]
+  --textbox     <file> <height> <width>
+
+Options:
+  --title, --backtitle, --default-item, --default-button <value>
+  --ok-label, --cancel-label, --yes-label, --no-label, --exit-label <text>
+  --no-cancel, --defaultno, --insecure, --separate-output, --no-tags, --no-items
+  --stdout, --stderr, --output-fd <fd>, --clear
+  --print-theme <name>
+
+Environment:
+  DUOLOG_THEME  calm, danger, or the name of ~/.config/duolog/themes/<name>.lua
+  DUOLOG_FX     on, off, or a list of background, marked, open, mark, ok, cancel, glow
+  DUOLOG_SPEED  animation speed from 0.1 to 10, 1 by default
+";
+
+fn fail(message: &str) -> ! {
+    eprintln!("duolog: {message}");
+    exit(EXIT_ERROR)
+}
+
+fn integer(name: &str, value: &str) -> i32 {
+    value.parse().unwrap_or_else(|_| fail(&format!("{name}: '{value}' is not a number")))
+}
+
+fn parse(args: Vec<String>) -> Request {
+    let mut request = Request {
+        kind: Kind::Message,
+        title: String::new(),
+        backtitle: String::new(),
+        separate: false,
+        insecure: false,
+        no_tags: false,
+        no_items: false,
+        default_item: None,
+        output_fd: 2,
+        text: String::new(),
+        height: 0,
+        width: 0,
+        list: 0,
+        items: vec![],
+        buttons: vec![],
+        button: 0,
+        value: String::new(),
+        percent: 0.0,
+    };
+    let mut labels = Labels::default();
+    let mut clear = false;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().unwrap_or_else(|| fail(&format!("{arg} needs a value")));
+        let kind = match arg.as_str() {
+            "--menu" => Kind::Menu,
+            "--checklist" => Kind::Checklist,
+            "--radiolist" => Kind::Radiolist,
+            "--yesno" => Kind::YesNo,
+            "--msgbox" => Kind::Message,
+            "--infobox" => Kind::Info,
+            "--inputbox" => Kind::Input,
+            "--passwordbox" => Kind::Password,
+            "--gauge" => Kind::Gauge,
+            "--textbox" => Kind::TextFile,
+            other => {
+                match other {
+                    "--title" => request.title = value(),
+                    "--backtitle" => request.backtitle = value(),
+                    "--default-item" => request.default_item = Some(value()),
+                    "--separate-output" => request.separate = true,
+                    "--insecure" => request.insecure = true,
+                    "--no-tags" | "--notags" => request.no_tags = true,
+                    "--no-items" | "--noitem" => request.no_items = true,
+                    "--stdout" => request.output_fd = 1,
+                    "--stderr" => request.output_fd = 2,
+                    "--output-fd" => request.output_fd = integer(&arg, &value()),
+                    "--ok-label" => labels.ok = Some(value()),
+                    "--cancel-label" => labels.cancel = Some(value()),
+                    "--yes-label" => labels.yes = Some(value()),
+                    "--no-label" => labels.no = Some(value()),
+                    "--exit-label" => labels.exit = Some(value()),
+                    "--no-cancel" | "--nocancel" => labels.no_cancel = true,
+                    "--defaultno" => labels.default = Some("no".into()),
+                    "--default-button" => labels.default = Some(value()),
+                    "--clear" => clear = true,
+                    "--print-theme" => {
+                        print!("{}", theme_source(&value(), false).unwrap_or_else(|e| fail(&e)));
+                        exit(EXIT_OK)
+                    }
+                    "--help" => {
+                        print!("{HELP}");
+                        exit(EXIT_OK)
+                    }
+                    _ => fail(&format!("{arg} is not supported")),
+                }
+                continue;
+            }
+        };
+        request.kind = kind;
+        parse_box(&mut request, &arg, args.collect());
+        parse_buttons(&mut request, labels);
+        return request;
+    }
+    if clear {
+        print!("\x1b[H\x1b[2J");
+        exit(EXIT_OK);
+    }
+    fail("expected a box, see duolog --help")
+}
+
+fn parse_box(request: &mut Request, name: &str, rest: Vec<String>) {
+    let kind = request.kind;
+    let fixed = if kind.is_list() { 4 } else { 3 };
+    if rest.len() < fixed {
+        fail(&format!("{name} expects at least {fixed} values, got {}", rest.len()));
+    }
+    request.height = integer(name, &rest[1]);
+    request.width = integer(name, &rest[2]);
+    request.text = rest[0].replace("\\n", "\n");
+    let extra = &rest[fixed..];
+    if kind.is_list() {
+        request.list = integer(name, &rest[3]);
+        parse_items(request, name, extra);
+        return;
+    }
+    if kind == Kind::TextFile {
+        let bytes = std::fs::read(&rest[0]).unwrap_or_else(|_| fail(&format!("can't open input file {}", rest[0])));
+        request.text = String::from_utf8_lossy(&bytes).replace('\t', "        ");
+    }
+    if kind == Kind::Gauge {
+        request.percent = extra.first().map_or(0, |p| integer(name, p)).clamp(0, 100) as f32;
+        return;
+    }
+    let allowed = if kind.is_field() { 1 } else { 0 };
+    if extra.len() > allowed {
+        fail(&format!("{name}: unexpected value '{}'", extra[allowed]));
+    }
+    request.value = extra.first().cloned().unwrap_or_default();
+}
+
+fn parse_items(request: &mut Request, name: &str, values: &[String]) {
+    let marks = request.kind.has_marks();
+    let columns = 1 + usize::from(!request.no_items) + usize::from(marks);
+    if values.is_empty() || values.len() % columns != 0 {
+        fail(&format!("{name} expects {columns} value(s) per item"));
+    }
+    let on = |s: &String| matches!(s.to_lowercase().as_str(), "on" | "yes" | "true" | "1");
+    request.items = values
+        .chunks(columns)
+        .map(|c| Item {
+            tag: c[0].clone(),
+            text: if request.no_items { String::new() } else { c[1].clone() },
+            on: marks && on(&c[columns - 1]),
+        })
+        .collect();
+    if request.kind == Kind::Radiolist {
+        let first = request.items.iter().position(|i| i.on);
+        for (i, item) in request.items.iter_mut().enumerate() {
+            item.on = Some(i) == first;
+        }
+    }
+}
+
+fn parse_buttons(request: &mut Request, labels: Labels) {
+    let button = |label: Option<String>, name: &str, code| Button { label: label.unwrap_or(name.into()), code };
+    request.buttons = match request.kind {
+        Kind::Info | Kind::Gauge => vec![],
+        Kind::Message => vec![button(labels.ok, "Ok", EXIT_OK)],
+        Kind::TextFile => vec![button(labels.exit, "Exit", EXIT_OK)],
+        Kind::YesNo => vec![button(labels.yes, "Yes", EXIT_OK), button(labels.no, "No", EXIT_CANCEL)],
+        _ => {
+            let mut buttons = vec![button(labels.ok, "Ok", EXIT_OK)];
+            if !labels.no_cancel {
+                buttons.push(button(labels.cancel, "Cancel", EXIT_CANCEL));
+            }
+            buttons
+        }
+    };
+    let last = request.buttons.len().saturating_sub(1);
+    request.button = match labels.default.as_deref() {
+        None | Some("ok" | "yes") => 0,
+        Some("cancel" | "no") => last.min(1),
+        Some(other) => fail(&format!("--default-button: '{other}' is not one of ok, yes, cancel, no")),
+    };
+}
+
+struct Progress {
+    percent: Option<f32>,
+    text: Option<String>,
+}
+
+fn read_progress() -> Receiver<Progress> {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        let mut lines = std::io::stdin().lock().lines().map_while(Result::ok);
+        while let Some(line) = lines.next() {
+            let mut progress = Progress { percent: line.trim().parse().ok(), text: None };
+            if line.trim() == "XXX" {
+                let block: Vec<String> = lines.by_ref().take_while(|l| l.trim() != "XXX").collect();
+                progress.percent = block.first().and_then(|l| l.trim().parse().ok());
+                let skip = usize::from(progress.percent.is_some());
+                progress.text = Some(block[skip..].join("\n").replace("\\n", "\n"));
+            }
+            if sender.send(progress).is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+struct Mark {
+    row: Rect,
+    since: f32,
+    seed: u32,
+}
+
+struct Layout {
+    window: Rect,
+    text: Rect,
+    body: Rect,
+    text_lines: Vec<String>,
+    buttons_y: u16,
+}
+
+struct App {
+    request: Request,
+    theme: Theme,
+    scene: Scene,
+    cursor: usize,
+    offset: usize,
+    glide: f32,
+    button: usize,
+    in_field: bool,
+    caret: usize,
+    scroll: usize,
+    pan: usize,
+    shown_percent: f32,
+    progress: Option<Receiver<Progress>>,
+    marks: Vec<Mark>,
+    marks_made: u32,
+    clock: f32,
+    closing: Option<(f32, i32)>,
+    finished: bool,
+}
+
+fn width(s: &str) -> u16 {
+    Line::raw(s).width() as u16
+}
+
+fn wrap(text: &str, limit: u16) -> Vec<String> {
+    let mut lines = vec![];
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            if !line.is_empty() && width(&line) + 1 + width(word) > limit {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, style: Style) {
+    if max == 0 || !buf.area.contains((x, y).into()) {
+        return;
+    }
+    if width(s) <= max {
+        buf.set_stringn(x, y, s, max as usize, style);
+    } else {
+        let (end, _) = buf.set_stringn(x, y, s, max as usize - 1, style);
+        buf.set_stringn(end, y, "…", 1, style);
+    }
+}
+
+fn column(value: &str, caret: usize) -> u16 {
+    width(&value.chars().take(caret).collect::<String>())
+}
+
+impl App {
+    fn new(request: Request) -> Self {
+        let scene = Scene::load();
+        let cursor = request
+            .default_item
+            .as_ref()
+            .and_then(|tag| request.items.iter().position(|item| &item.tag == tag))
+            .unwrap_or(0);
+        App {
+            theme: scene.theme,
+            scene,
+            cursor,
+            offset: 0,
+            glide: cursor as f32,
+            button: request.button,
+            in_field: request.kind.is_field(),
+            caret: request.value.chars().count(),
+            scroll: 0,
+            pan: 0,
+            shown_percent: request.percent,
+            progress: None,
+            marks: vec![],
+            marks_made: 0,
+            clock: 0.0,
+            closing: None,
+            finished: false,
+            request,
+        }
+    }
+
+    fn mark_width(&self) -> u16 {
+        if self.request.kind.has_marks() { 4 } else { 0 }
+    }
+
+    fn tag_width(&self) -> u16 {
+        if self.request.no_tags {
+            return 0;
+        }
+        self.request.items.iter().map(|i| width(&i.tag) + 2).max().unwrap_or(0)
+    }
+
+    fn button_labels(&self) -> Vec<String> {
+        let widest = self.request.buttons.iter().map(|b| width(&b.label)).max().unwrap_or(0).max(6) as usize;
+        self.request.buttons.iter().map(|b| format!("  {:^widest$}  ", b.label)).collect()
+    }
+
+    fn layout(&self, screen: Rect) -> Layout {
+        let r = &self.request;
+        let max_width = screen.width.saturating_sub(4);
+        let max_height = screen.height.saturating_sub(2);
+        let buttons = self.button_labels().iter().map(|l| width(l) + 4).sum::<u16>();
+        let row = match r.kind {
+            k if k.is_list() => {
+                self.mark_width() + self.tag_width() + r.items.iter().map(|i| width(&i.text)).max().unwrap_or(0)
+            }
+            Kind::Input | Kind::Password | Kind::Gauge => 44,
+            _ => 0,
+        };
+        let natural = row.max(r.text.lines().map(width).max().unwrap_or(0)).max(width(&r.title) + 4).max(24) + 8;
+        let w = match r.width {
+            0 => natural,
+            n if n < 0 => max_width,
+            n => n as u16,
+        }
+        .max(buttons + 4)
+        .min(max_width);
+        let inner = w.saturating_sub(6);
+        let text_lines = match r.kind {
+            Kind::TextFile => r.text.lines().map(String::from).collect(),
+            _ => wrap(&r.text, inner.max(1)),
+        };
+        let wanted_body = match r.kind {
+            k if k.is_list() && r.list > 0 => (r.list as usize).min(r.items.len()) as u16,
+            k if k.is_list() => r.items.len() as u16,
+            Kind::Input | Kind::Password | Kind::Gauge => 1,
+            _ => 0,
+        };
+        let text_height = text_lines.len().min(u16::MAX as usize / 4) as u16;
+        let gap = u16::from(wanted_body > 0 && text_height > 0);
+        let chrome = 4 + gap + if r.kind.has_buttons() { 2 } else { 0 };
+        let needed = chrome + wanted_body + if r.kind == Kind::TextFile { 1 } else { text_height };
+        let h = match r.height {
+            0 => chrome + wanted_body + text_height,
+            n if n < 0 => max_height,
+            n => (n as u16).max(needed),
+        }
+        .min(max_height);
+        let room = h.saturating_sub(chrome);
+        let text_rows = text_height.min(room.saturating_sub(wanted_body.min(3)));
+        let window = Rect::new((screen.width - w) / 2, (screen.height - h) / 2, w, h);
+        let text = Rect::new(window.x + 3, window.y + 2, inner, text_rows);
+        let body = Rect::new(text.x, text.bottom() + gap, inner, wanted_body.min(room - text_rows));
+        Layout { window, text, body, text_lines, buttons_y: window.bottom().saturating_sub(3) }
+    }
+
+    fn key(&mut self, key: KeyEvent, layout: &Layout) {
+        let kind = self.request.kind;
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return self.close(EXIT_ERROR);
+        }
+        if kind == Kind::Gauge {
+            return;
+        }
+        let count = self.request.buttons.len();
+        match key.code {
+            KeyCode::Esc => self.close(EXIT_ERROR),
+            KeyCode::Enter if self.in_field => self.close(EXIT_OK),
+            KeyCode::Enter => self.press(self.button),
+            KeyCode::Tab | KeyCode::BackTab if kind.is_field() => self.cycle(key.code == KeyCode::Tab),
+            _ if self.in_field && self.edit(key) => {}
+            KeyCode::Left if kind == Kind::TextFile => self.pan = self.pan.saturating_sub(4),
+            KeyCode::Right if kind == Kind::TextFile => {
+                let longest = layout.text_lines.iter().map(|l| width(l)).max().unwrap_or(0);
+                self.pan = (self.pan + 4).min(longest.saturating_sub(layout.text.width) as usize);
+            }
+            KeyCode::Right | KeyCode::Tab => self.button = (self.button + 1) % count,
+            KeyCode::Left | KeyCode::BackTab => self.button = (self.button + count - 1) % count,
+            _ if kind.is_list() => self.key_list(key.code, layout),
+            _ if kind.is_field() => self.key_field_buttons(key),
+            _ => self.key_text(key.code, layout),
+        }
+    }
+
+    fn press(&mut self, button: usize) {
+        self.button = button;
+        self.close(self.request.buttons[button].code);
+    }
+
+    fn cycle(&mut self, forward: bool) {
+        let last = self.request.buttons.len() - 1;
+        match (self.in_field, forward) {
+            (true, _) => {
+                self.in_field = false;
+                self.button = if forward { 0 } else { last };
+            }
+            (false, true) if self.button < last => self.button += 1,
+            (false, false) if self.button > 0 => self.button -= 1,
+            _ => {
+                self.in_field = true;
+                self.button = 0;
+            }
+        }
+    }
+
+    fn edit(&mut self, key: KeyEvent) -> bool {
+        let count = self.request.value.chars().count();
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let byte = |value: &str, at: usize| value.char_indices().nth(at).map_or(value.len(), |(i, _)| i);
+        match key.code {
+            KeyCode::Char('u') if control => {
+                self.request.value.clear();
+                self.caret = 0;
+            }
+            KeyCode::Char('a') if control => self.caret = 0,
+            KeyCode::Char('e') if control => self.caret = count,
+            KeyCode::Char(_) if control => {}
+            KeyCode::Char(c) => {
+                let at = byte(&self.request.value, self.caret);
+                self.request.value.insert(at, c);
+                self.caret += 1;
+            }
+            KeyCode::Backspace if self.caret > 0 => {
+                self.caret -= 1;
+                let at = byte(&self.request.value, self.caret);
+                self.request.value.remove(at);
+            }
+            KeyCode::Delete if self.caret < count => {
+                let at = byte(&self.request.value, self.caret);
+                self.request.value.remove(at);
+            }
+            KeyCode::Left => self.caret = self.caret.saturating_sub(1),
+            KeyCode::Right => self.caret = (self.caret + 1).min(count),
+            KeyCode::Home => self.caret = 0,
+            KeyCode::End => self.caret = count,
+            KeyCode::Down => self.in_field = false,
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_field_buttons(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.in_field = true,
+            KeyCode::Char(' ') => self.press(self.button),
+            KeyCode::Char(_) | KeyCode::Backspace => {
+                self.in_field = true;
+                self.button = 0;
+                self.edit(key);
+            }
+            _ => {}
+        }
+    }
+
+    fn key_text(&mut self, code: KeyCode, layout: &Layout) {
+        let page = layout.text.height.max(1) as usize;
+        let last = layout.text_lines.len().saturating_sub(page);
+        self.scroll = match code {
+            KeyCode::Up => self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll + 1,
+            KeyCode::PageUp => self.scroll.saturating_sub(page),
+            KeyCode::PageDown => self.scroll + page,
+            KeyCode::Char(' ') if self.request.kind == Kind::TextFile => self.scroll + page,
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            KeyCode::Char(' ') => return self.press(self.button),
+            KeyCode::Char(c) => {
+                let starts = |b: &Button| b.label.to_lowercase().starts_with(&c.to_lowercase().to_string());
+                if let Some(i) = self.request.buttons.iter().position(starts) {
+                    self.press(i);
+                }
+                return;
+            }
+            _ => return,
+        }
+        .min(last);
+    }
+
+    fn key_list(&mut self, code: KeyCode, layout: &Layout) {
+        let last = self.request.items.len() - 1;
+        let page = layout.body.height.max(1) as usize;
+        match code {
+            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down => self.cursor = (self.cursor + 1).min(last),
+            KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(page),
+            KeyCode::PageDown => self.cursor = (self.cursor + page).min(last),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = last,
+            KeyCode::Char(' ') if self.request.kind.has_marks() => self.toggle(layout),
+            KeyCode::Char(' ') => self.press(self.button),
+            KeyCode::Char(c) => self.jump(c),
+            _ => {}
+        }
+        if self.cursor < self.offset {
+            self.offset = self.cursor;
+        } else if self.cursor >= self.offset + page {
+            self.offset = self.cursor + 1 - page;
+        }
+    }
+
+    fn jump(&mut self, c: char) {
+        let count = self.request.items.len();
+        let starts = |i: &usize| {
+            let item = &self.request.items[*i];
+            let label = if self.request.no_tags { &item.text } else { &item.tag };
+            label.to_lowercase().starts_with(&c.to_lowercase().to_string())
+        };
+        if let Some(i) = (1..=count).map(|step| (self.cursor + step) % count).find(starts) {
+            self.cursor = i;
+        }
+    }
+
+    fn toggle(&mut self, layout: &Layout) {
+        if self.request.kind == Kind::Radiolist {
+            for item in &mut self.request.items {
+                item.on = false;
+            }
+        }
+        let item = &mut self.request.items[self.cursor];
+        item.on = !item.on;
+        let y = layout.body.y + (self.cursor - self.offset) as u16;
+        if !item.on || y >= layout.body.bottom() {
+            return;
+        }
+        let row = Rect::new(layout.body.x, y, layout.body.width, 1);
+        self.marks_made += 1;
+        self.marks.push(Mark { row, since: self.clock, seed: self.marks_made });
+    }
+
+    fn close(&mut self, code: i32) {
+        self.closing = Some((self.clock, code));
+    }
+
+    fn marked(&self) -> usize {
+        self.request.items.iter().filter(|i| i.on).count()
+    }
+
+    fn phase(&self) -> f32 {
+        if self.scene.glow { self.clock } else { 0.0 }
+    }
+
+    fn follow_progress(&mut self) {
+        let Some(progress) = &self.progress else { return };
+        loop {
+            match progress.try_recv() {
+                Ok(update) => {
+                    if let Some(percent) = update.percent {
+                        self.request.percent = percent.clamp(0.0, 100.0);
+                    }
+                    if let Some(text) = update.text {
+                        self.request.text = text;
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        if self.closing.is_none() {
+            self.close(EXIT_OK);
+        }
+    }
+
+    fn update(&mut self, dt: f32) {
+        self.clock += dt;
+        self.follow_progress();
+        let follow = |rate: f32| if self.scene.glow { 1.0 - (-rate * dt).exp() } else { 1.0 };
+        let (fast, slow) = (follow(22.0), follow(9.0));
+        self.glide += (self.cursor as f32 - self.glide) * fast;
+        self.shown_percent += (self.request.percent - self.shown_percent) * slow;
+    }
+
+    fn draw(&mut self, buf: &mut Buffer, layout: &Layout, dt: f32) {
+        self.draw_sky(buf);
+        let mut panel = Buffer::empty(buf.area);
+        self.draw_panel(&mut panel, layout);
+        let surface = self.scene.surface.clone();
+        {
+            let mut surface = surface.borrow_mut();
+            surface.window = layout.window;
+            surface.panel = panel;
+            std::mem::swap(&mut surface.frame, buf);
+        }
+        let _ = self.describe(layout, dt);
+        self.scene.call("background", self.clock);
+        self.scene.call("marked", self.clock);
+        self.place_window(&mut surface.borrow_mut());
+        self.play_transition();
+        self.play_marks();
+        std::mem::swap(&mut surface.borrow_mut().frame, buf);
+        if let Some(error) = &self.scene.error {
+            let style = Style::new().fg(Color::White).bg(Color::Red);
+            put(buf, 0, buf.area.height.saturating_sub(1), &format!(" {error} "), buf.area.width, style);
+        }
+    }
+
+    fn transition(&self) -> Option<(&'static str, f32)> {
+        match self.closing {
+            Some((since, EXIT_OK)) => Some(("ok", self.clock - since)),
+            Some((since, _)) => Some(("cancel", self.clock - since)),
+            None if self.clock < self.scene.duration("open") => Some(("open", self.clock)),
+            None => None,
+        }
+    }
+
+    fn describe(&self, layout: &Layout, dt: f32) -> mlua::Result<()> {
+        let state = &self.scene.state;
+        let window = self.scene.lua.create_table()?;
+        window.set("x", layout.window.x + 1)?;
+        window.set("y", layout.window.y + 1)?;
+        window.set("width", layout.window.width)?;
+        window.set("height", layout.window.height)?;
+        state.set("window", window)?;
+        state.set("time", self.clock)?;
+        state.set("dt", dt)?;
+        state.set("phase", self.transition().map_or("idle", |(name, _)| name))?;
+        state.set("marked", if self.request.kind == Kind::Checklist { self.marked() } else { 0 })?;
+        state.set("total", self.request.items.len())
+    }
+
+    fn place_window(&self, surface: &mut Surface) {
+        let area = surface.frame.area;
+        let w = surface.window;
+        if self.transition().is_some() {
+            surface.behind = surface.frame.clone();
+        } else {
+            let shadow = Rect::new(w.x + 2, w.y + 1, w.width, w.height).intersection(area);
+            for at in shadow.positions() {
+                let cell = &mut surface.frame[at];
+                let dark = color(mix(rgb_of(cell.bg).unwrap_or_default(), (0.0, 0.0, 0.0), 0.5));
+                cell.set_symbol(" ").set_bg(dark);
+            }
+        }
+        for at in w.intersection(area).positions() {
+            surface.frame[at] = surface.panel[at].clone();
+        }
+    }
+
+    fn play_transition(&mut self) {
+        let Some((name, elapsed)) = self.transition() else { return };
+        let done = self.scene.call(name, elapsed) || elapsed >= self.scene.duration(name);
+        self.finished = self.closing.is_some() && done;
+    }
+
+    fn play_marks(&mut self) {
+        let duration = self.scene.duration("mark");
+        self.marks.retain(|mark| self.clock - mark.since < duration);
+        for i in 0..self.marks.len() {
+            let mark = &self.marks[i];
+            let elapsed = self.clock - mark.since;
+            if self.scene.state.set("seed", mark.seed).and_then(|_| self.describe_row(mark.row)).is_ok() {
+                self.scene.call("mark", elapsed);
+            }
+        }
+    }
+
+    fn describe_row(&self, row: Rect) -> mlua::Result<()> {
+        let table = self.scene.lua.create_table()?;
+        table.set("x", row.x + 1)?;
+        table.set("y", row.y + 1)?;
+        table.set("width", row.width)?;
+        self.scene.state.set("row", table)
+    }
+
+    fn sky(&self, y: u16, height: u16) -> Rgb {
+        mix(self.theme.sky_top, self.theme.sky_bottom, y as f32 / height.max(1) as f32)
+    }
+
+    fn draw_sky(&self, buf: &mut Buffer) {
+        let area = buf.area;
+        for y in 0..area.height {
+            buf.set_style(Rect::new(0, y, area.width, 1), Style::new().bg(color(self.sky(y, area.height))));
+        }
+        let title = Style::new().fg(color(self.theme.muted)).add_modifier(Modifier::BOLD);
+        put(buf, 2, 0, &self.request.backtitle, area.width.saturating_sub(4), title);
+    }
+
+    fn draw_panel(&self, buf: &mut Buffer, layout: &Layout) {
+        let (t, w) = (self.theme, layout.window);
+        if w.width < 8 || w.height < 5 {
+            return;
+        }
+        buf.set_style(w, Style::new().fg(color(t.text)).bg(color(t.panel)));
+        self.draw_border(buf, w);
+        let lines = layout.text_lines.iter().skip(self.scroll).take(layout.text.height as usize);
+        for (i, line) in lines.enumerate() {
+            let line: String = line.chars().skip(self.pan).collect();
+            put(buf, layout.text.x, layout.text.y + i as u16, &line, layout.text.width, Style::new().fg(color(t.text)));
+        }
+        self.draw_scrollbar(buf, layout.text, layout.text_lines.len(), self.scroll);
+        match self.request.kind {
+            Kind::Input | Kind::Password => self.draw_field(buf, layout.body),
+            Kind::Gauge => self.draw_gauge(buf, layout.body),
+            _ => {
+                for row in 0..layout.body.height {
+                    self.draw_row(buf, layout.body, row);
+                }
+                self.draw_scrollbar(buf, layout.body, self.request.items.len(), self.offset);
+            }
+        }
+        self.draw_buttons(buf, layout);
+    }
+
+    fn draw_field(&self, buf: &mut Buffer, field: Rect) {
+        if field.height == 0 || field.width < 3 {
+            return;
+        }
+        let t = self.theme;
+        let secret = self.request.kind == Kind::Password;
+        let value = match (secret, self.request.insecure) {
+            (false, _) => self.request.value.clone(),
+            (true, true) => "•".repeat(self.request.value.chars().count()),
+            (true, false) => String::new(),
+        };
+        let caret = if secret && !self.request.insecure { 0 } else { self.caret };
+        buf.set_style(field, Style::new().bg(color(mix(t.panel, t.accent, if self.in_field { 0.2 } else { 0.1 }))));
+        let mut from = 0;
+        while column(&value, caret) - column(&value, from) > field.width - 1 {
+            from += 1;
+        }
+        let shown: String = value.chars().skip(from).collect();
+        buf.set_stringn(field.x, field.y, &shown, field.width as usize, Style::new().fg(color(t.text)));
+        if self.in_field {
+            let x = field.x + column(&value, caret) - column(&value, from);
+            let blink = 0.75 + 0.25 * (self.phase() * 5.0).cos();
+            let bg = color(mix(t.panel, t.accent, blink));
+            buf[(x, field.y)].set_bg(bg).set_fg(color(t.panel));
+        }
+    }
+
+    fn draw_gauge(&self, buf: &mut Buffer, bar: Rect) {
+        if bar.height == 0 {
+            return;
+        }
+        let t = self.theme;
+        let label = format!("{}%", self.request.percent as u32);
+        let start = bar.x + bar.width.saturating_sub(width(&label)) / 2;
+        let filled = self.shown_percent / 100.0 * bar.width as f32;
+        put(buf, start, bar.y, &label, bar.width, Style::new().add_modifier(Modifier::BOLD));
+        for i in 0..bar.width {
+            let along = i as f32 / bar.width as f32;
+            let wave = 0.5 + 0.5 * (along * 5.0 - self.phase() * 4.0).sin();
+            let part = (filled - i as f32).clamp(0.0, 1.0);
+            let empty = mix(t.panel, t.muted, 0.2);
+            let cell = &mut buf[(bar.x + i, bar.y)];
+            cell.set_bg(color(mix(empty, mix(t.accent, t.accent_alt, wave), part)));
+            cell.set_fg(color(if part > 0.5 { t.panel } else { t.text }));
+        }
+    }
+
+    fn draw_border(&self, buf: &mut Buffer, w: Rect) {
+        let t = self.theme;
+        let (right, bottom) = (w.right() - 1, w.bottom() - 1);
+        let mut edge = |x: u16, y: u16, s: &str| {
+            let phase = (x as f32 * 0.07 + y as f32 * 0.16) - self.phase() * 1.8;
+            let fg = mix(t.accent, t.accent_alt, 0.5 + 0.5 * phase.sin());
+            buf[(x, y)].set_symbol(s).set_fg(color(fg));
+        };
+        for x in w.x + 1..right {
+            edge(x, w.y, "─");
+            edge(x, bottom, "─");
+        }
+        for y in w.y + 1..bottom {
+            edge(w.x, y, "│");
+            edge(right, y, "│");
+        }
+        edge(w.x, w.y, "╭");
+        edge(right, w.y, "╮");
+        edge(w.x, bottom, "╰");
+        edge(right, bottom, "╯");
+        if !self.request.title.is_empty() {
+            let title = format!(" {} ", self.request.title);
+            let max = w.width - 4;
+            let x = w.x + (w.width - width(&title).min(max)) / 2;
+            put(buf, x, w.y, &title, max, Style::new().fg(color(t.accent_alt)).add_modifier(Modifier::BOLD));
+        }
+        if self.request.kind == Kind::Checklist {
+            let label = format!(" {} / {} ", self.marked(), self.request.items.len());
+            let x = right.saturating_sub(width(&label) + 2);
+            put(buf, x, bottom, &label, width(&label), Style::new().fg(color(t.muted)));
+        }
+    }
+
+    fn draw_row(&self, buf: &mut Buffer, list: Rect, row: u16) {
+        let index = self.offset + row as usize;
+        let Some(item) = self.request.items.get(index) else { return };
+        let (t, y) = (self.theme, list.y + row);
+        let heat = (1.0 - (index as f32 - self.glide).abs()).max(0.0);
+        for i in 0..list.width {
+            let along = i as f32 / list.width as f32;
+            let glow = heat * (0.55 - 0.35 * along + 0.06 * (self.phase() * 3.0 - along * 6.0).sin());
+            buf[(list.x + i, y)].set_bg(color(mix(t.panel, t.accent, glow)));
+        }
+        let mut x = list.x;
+        if self.request.kind.has_marks() {
+            let round = self.request.kind == Kind::Radiolist;
+            let (mark, fg) = match (item.on, round) {
+                (true, false) => ("[✓]", t.accent_alt),
+                (false, false) => ("[ ]", t.muted),
+                (true, true) => ("(•)", t.accent_alt),
+                (false, true) => ("( )", t.muted),
+            };
+            put(buf, x, y, mark, 3, Style::new().fg(color(fg)).add_modifier(Modifier::BOLD));
+            x += self.mark_width();
+        }
+        let tag_width = self.tag_width();
+        let left = list.right().saturating_sub(x);
+        let tag = Style::new().fg(color(mix(t.accent, (255.0, 255.0, 255.0), heat))).add_modifier(Modifier::BOLD);
+        if !self.request.no_tags {
+            put(buf, x, y, &item.tag, tag_width.min(left), tag);
+        }
+        x += tag_width;
+        let text = Style::new().fg(color(mix(t.text, (255.0, 255.0, 255.0), heat)));
+        put(buf, x, y, &item.text, list.right().saturating_sub(x), text);
+    }
+
+    fn draw_scrollbar(&self, buf: &mut Buffer, list: Rect, count: usize, offset: usize) {
+        if list.height == 0 || count <= list.height as usize {
+            return;
+        }
+        let total = count as f32;
+        let size = (list.height as f32 * list.height as f32 / total).max(1.0);
+        let start = offset as f32 / (total - list.height as f32) * (list.height as f32 - size);
+        for row in 0..list.height {
+            let inside = row as f32 + 0.5 >= start && (row as f32) < start + size;
+            let (symbol, fg) = if inside { ("┃", self.theme.accent) } else { ("│", self.theme.muted) };
+            put(buf, list.right() + 1, list.y + row, symbol, 1, Style::new().fg(color(fg)));
+        }
+    }
+
+    fn draw_buttons(&self, buf: &mut Buffer, layout: &Layout) {
+        let t = self.theme;
+        let labels = self.button_labels();
+        let total = (labels.iter().map(|l| width(l) + 4).sum::<u16>()).saturating_sub(4);
+        let mut x = layout.window.x + layout.window.width.saturating_sub(total) / 2;
+        for (i, label) in labels.iter().enumerate() {
+            let pulse = 0.5 + 0.5 * (self.phase() * 4.0).sin();
+            let style = if i == self.button && !self.in_field {
+                Style::new()
+                    .fg(color(mix(t.panel, (0.0, 0.0, 0.0), 0.6)))
+                    .bg(color(mix(t.accent, t.accent_alt, pulse * 0.45)))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(color(t.muted)).bg(color(mix(t.panel, t.muted, 0.18)))
+            };
+            put(buf, x, layout.buttons_y, label, width(label), style);
+            x += width(label) + 4;
+        }
+    }
+
+    fn output(&self) -> String {
+        match self.request.kind {
+            Kind::Menu => return self.request.items[self.cursor].tag.clone(),
+            Kind::Input | Kind::Password => return self.request.value.clone(),
+            _ => {}
+        }
+        let marked = self.request.items.iter().filter(|i| i.on);
+        if self.request.separate {
+            return marked.map(|i| format!("{}\n", i.tag)).collect();
+        }
+        let quoted = |tag: &String| {
+            if tag.is_empty() || tag.contains(char::is_whitespace) { format!("\"{tag}\"") } else { tag.clone() }
+        };
+        marked.map(|i| quoted(&i.tag)).collect::<Vec<_>>().join(" ")
+    }
+}
+
+fn open_tty() -> std::io::Result<File> {
+    OpenOptions::new().read(true).write(true).open("/dev/tty")
+}
+
+struct Screen(Terminal<CrosstermBackend<BufWriter<File>>>);
+
+impl Screen {
+    fn open() -> std::io::Result<Self> {
+        let mut tty = open_tty()?;
+        terminal::enable_raw_mode()?;
+        execute!(tty, terminal::EnterAlternateScreen, cursor::Hide)?;
+        let backend = CrosstermBackend::new(BufWriter::with_capacity(1 << 18, tty));
+        Ok(Screen(Terminal::new(backend)?))
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = execute!(self.0.backend_mut(), terminal::LeaveAlternateScreen, cursor::Show);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+fn show_info(app: &mut App) -> std::io::Result<i32> {
+    let mut terminal = Terminal::new(CrosstermBackend::new(BufWriter::with_capacity(1 << 18, open_tty()?)))?;
+    execute!(terminal.backend_mut(), terminal::Clear(terminal::ClearType::All))?;
+    app.clock = LONGEST_EFFECT;
+    terminal.draw(|frame| {
+        let area = frame.area();
+        let layout = app.layout(area);
+        app.update(0.0);
+        app.draw(frame.buffer_mut(), &layout, 0.0);
+    })?;
+    let bottom = terminal.size()?.height.saturating_sub(1);
+    execute!(terminal.backend_mut(), cursor::MoveTo(0, bottom), cursor::Show)?;
+    Ok(EXIT_OK)
+}
+
+fn run(app: &mut App) -> std::io::Result<i32> {
+    let speed = animation_speed();
+    let mut screen = Screen::open()?;
+    let size = screen.0.size()?;
+    let first = app.layout(Rect::new(0, 0, size.width, size.height));
+    app.offset = (app.cursor + 1).saturating_sub(first.body.height.max(1) as usize);
+    if app.request.kind == Kind::Gauge {
+        app.progress = Some(read_progress());
+    }
+    let pause = if app.scene.animated() { FRAME } else { STILL_FRAME };
+    let mut last = Instant::now();
+    loop {
+        let started = Instant::now();
+        let dt = started.duration_since(last).as_secs_f32().min(0.1) * speed;
+        last = started;
+        let size = screen.0.size()?;
+        let area = Rect::new(0, 0, size.width, size.height);
+        app.update(dt);
+        let layout = app.layout(area);
+        screen.0.draw(|frame| {
+            let buf = frame.buffer_mut();
+            if buf.area == area {
+                app.draw(buf, &layout, dt);
+            }
+        })?;
+        if let (true, Some((_, code))) = (app.finished, app.closing) {
+            return Ok(code);
+        }
+        let mut wait = pause.saturating_sub(started.elapsed());
+        while event::poll(wait)? {
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => match app.closing {
+                    Some((_, code)) => return Ok(code),
+                    None => app.key(key, &layout),
+                },
+                _ => {}
+            }
+            wait = if app.scene.animated() { pause.saturating_sub(started.elapsed()) } else { Duration::ZERO };
+        }
+    }
+}
+
+fn main() {
+    let mut app = App::new(parse(std::env::args().skip(1).collect()));
+    let outcome = if app.request.kind == Kind::Info { show_info(&mut app) } else { run(&mut app) };
+    match outcome {
+        Ok(EXIT_OK) => {
+            let mut sink = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(app.request.output_fd) });
+            if let Err(error) = sink.write_all(app.output().as_bytes()) {
+                fail(&error.to_string());
+            }
+        }
+        Ok(code) => exit(code),
+        Err(error) => fail(&error.to_string()),
+    }
+}
