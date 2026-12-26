@@ -327,6 +327,10 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
 }
 
+fn is_light(c: Rgb) -> bool {
+    c.0 * 0.299 + c.1 * 0.587 + c.2 * 0.114 > 140.0
+}
+
 fn color(c: Rgb) -> Color {
     Color::Rgb(c.0 as u8, c.1 as u8, c.2 as u8)
 }
@@ -1622,12 +1626,13 @@ impl App {
         }
         let tag_width = self.tag_width();
         let left = list.right().saturating_sub(x);
-        let tag = Style::new().fg(color(mix(t.accent, (255.0, 255.0, 255.0), heat))).add_modifier(Modifier::BOLD);
+        let strong = if is_light(t.panel) { (0.0, 0.0, 0.0) } else { (255.0, 255.0, 255.0) };
+        let tag = Style::new().fg(color(mix(t.accent, strong, heat))).add_modifier(Modifier::BOLD);
         if !self.request.no_tags {
             put(buf, x, y, &item.tag, tag_width.min(left), tag);
         }
         x += tag_width;
-        let text = Style::new().fg(color(mix(t.text, (255.0, 255.0, 255.0), heat)));
+        let text = Style::new().fg(color(mix(t.text, strong, heat)));
         put(buf, x, y, &item.text, list.right().saturating_sub(x), text);
     }
 
@@ -1647,6 +1652,7 @@ impl App {
 
     fn draw_buttons(&self, buf: &mut Buffer, layout: &Layout) {
         let t = self.theme;
+        let label_shade = if is_light(t.panel) { (255.0, 255.0, 255.0) } else { (0.0, 0.0, 0.0) };
         let labels = self.button_labels();
         let total = (labels.iter().map(|l| width(l) + 4).sum::<u16>()).saturating_sub(4);
         let mut x = layout.window.x + layout.window.width.saturating_sub(total) / 2;
@@ -1654,7 +1660,7 @@ impl App {
             let pulse = 0.5 + 0.5 * (self.phase() * 4.0).sin();
             let style = if i == self.button && !self.in_field {
                 Style::new()
-                    .fg(color(mix(t.panel, (0.0, 0.0, 0.0), 0.6)))
+                    .fg(color(mix(t.panel, label_shade, 0.6)))
                     .bg(color(mix(t.accent, t.accent_alt, pulse * 0.45)))
                     .add_modifier(Modifier::BOLD)
             } else {
