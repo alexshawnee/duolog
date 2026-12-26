@@ -10,7 +10,7 @@ local cipher = {
     accent = "#ffab2e",
     accent_alt = "#ff5a3c",
   },
-  timing = { mark = 0.8, ok = 1.3 },
+  timing = { mark = 0.6, ok = 1.3 },
 }
 
 local paint = {
@@ -119,11 +119,13 @@ end
 
 function cipher.mark(canvas, state)
   calm.mark(canvas, state)
-  local row = state.row
-  for i = 0, row.width - 1 do
-    local wave = state.progress * 1.5 - i / row.width
-    if wave > 0 and wave < 0.3 then
-      canvas:put(row.x + i, row.y, letter(row.x + i, row.y, state.time * 5), 0xfff0c8)
+  local w, row = state.window, state.row
+  for i = 1, 14 do
+    local wave = state.progress * 1.5 - i / 14
+    if wave > 0 and wave < 0.5 then
+      for _, x in ipairs({ w.x - i, w.x + w.width - 1 + i }) do
+        canvas:put(x, row.y, letter(x, row.y, state.time * 5), mix(0xfff0c8, canvas:bg(x, row.y), wave * 2))
+      end
     end
   end
 end

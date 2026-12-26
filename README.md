@@ -44,7 +44,11 @@ Supported boxes: `menu`, `checklist`, `radiolist`, `yesno`, `msgbox`, `infobox`,
 DUOLOG_THEME=danger duolog --yesno "Drop the database?" 0 0
 ```
 
-`calm` (default) and `danger` are built in. `storm`, `pony`, `cipher`, `america`, `dubai`, `ufo`, `tao` and `claude` are files. `DUOLOG_FX=off` turns the animations off, `DUOLOG_SPEED=0.5` slows them down by half, `DUOLOG_SPEED=2` doubles the speed (0.1 to 10).
+`calm` (default) and `danger` are built in. `storm`, `pony`, `cipher`, `america`, `dubai`, `ufo`, `tao`, `train`, `haiku`, `winter`, `glitch`, `origami`, `hamster` and `claude` are files. `DUOLOG_FX=off` turns the animations off, `DUOLOG_SPEED=0.5` slows them down by half, `DUOLOG_SPEED=2` doubles the speed (0.1 to 10).
+
+`hamster` is best with `--gauge`: the closer to 100%, the faster it runs.
+
+Without 24-bit color `duolog` falls back to 256 colors. If your terminal has it but `duolog` does not notice, which is common over ssh, set `COLORTERM=truecolor`. `NO_COLOR` is respected.
 
 `claude` is what Claude drew when I asked what represents it: not a face, but attention moving between words. The way the last phrase comes together was my idea, the rest is its own answer. It does not speak for Anthropic, and I claim no rights to it.
 
