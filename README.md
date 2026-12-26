@@ -44,7 +44,9 @@ Supported boxes: `menu`, `checklist`, `radiolist`, `yesno`, `msgbox`, `infobox`,
 DUOLOG_THEME=danger duolog --yesno "Drop the database?" 0 0
 ```
 
-`calm` (default) and `danger` are built in. `storm`, `pony`, `cipher`, `america`, `dubai`, `ufo`, `tao`, `train`, `haiku`, `winter`, `glitch`, `origami`, `hamster` and `claude` are files. `DUOLOG_FX=off` turns the animations off, `DUOLOG_SPEED=0.5` slows them down by half, `DUOLOG_SPEED=2` doubles the speed (0.1 to 10).
+`calm` (default) and `danger` are built in. `classic`, `storm`, `pony`, `cipher`, `america`, `dubai`, `ufo`, `tao`, `train`, `haiku`, `winter`, `glitch`, `origami`, `hamster` and `claude` are files. `DUOLOG_FX=off` turns the animations off, `DUOLOG_SPEED=0.5` slows them down by half, `DUOLOG_SPEED=2` doubles the speed (0.1 to 10).
+
+`classic` is for those who miss the blue screen with a gray window: only the background moves, and the window closes at once.
 
 `hamster` is best with `--gauge`: the closer to 100%, the faster it runs.
 
