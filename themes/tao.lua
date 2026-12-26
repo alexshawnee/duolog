@@ -8,7 +8,7 @@ local tao = {
     accent = "#c4604a",
     accent_alt = "#4d7f78",
   },
-  timing = { mark = 1.1, ok = 2.4 },
+  timing = { mark = 1.1, ok = 1.4 },
 }
 
 local ink, snow, seal = 0x23262a, 0xfdfbf4, 0xb8442f
@@ -261,7 +261,7 @@ function tao.mark(canvas, state)
 end
 
 local function dissolve(canvas, state)
-  local w, t = state.window, state.elapsed
+  local w, t = state.window, state.progress * 2.4
   for row = w.y + w.height - 1, w.y, -1 do
     for column = w.x, w.x + w.width - 1 do
       local late = noise(column, row) * 0.35 + (row - w.y) / w.height * 0.2
@@ -307,7 +307,7 @@ local function whole(sheet, cx, cy, radius, angle, amount)
 end
 
 function tao.ok(canvas, state)
-  local now, time = state.elapsed, state.time
+  local now, time = state.progress * 2.4, state.time
   dissolve(canvas, state)
   local cx, cy, rx, ry = orbit(state)
   local radius = math.max(3, math.min(11, canvas.height * 0.4))
